@@ -1,0 +1,120 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+app_title="URL Downloader"
+downloads_dir="$HOME/Downloads"
+
+prompt_urls() {
+  osascript <<'APPLESCRIPT'
+    try
+      tell application "System Events" to activate
+      set dlg to display dialog "Paste one URL per line to download:" default answer "" with title "URL Downloader" buttons {"Cancel", "Download"} default button "Download"
+      text returned of dlg
+    on error number -128
+      return ""
+    end try
+APPLESCRIPT
+}
+
+confirm_another() {
+  osascript <<'APPLESCRIPT'
+    tell application "System Events" to activate
+    set dlg to display dialog "Download another?" with title "URL Downloader" buttons {"No","Yes"} default button "Yes"
+    if button returned of dlg is "Yes" then
+      return "Yes"
+    else
+      return "No"
+    end if
+APPLESCRIPT
+}
+
+notify() {
+  osascript -e 'display notification "'"$2"'" with title "'"$1"'"'
+}
+
+quick_message() {
+  osascript <<'APPLESCRIPT'
+    try
+      tell application "System Events" to activate
+      display dialog "Invalid URL — try again" with title "URL Downloader" buttons {"OK"} giving up after 1
+    end try
+APPLESCRIPT
+}
+
+unique_path() {
+  local path="$1"
+  local dir="${path%/*}"
+  local file="${path##*/}"
+  local name="${file%.*}"
+  local ext="${file##*.}"
+  if [[ "$name" == "$ext" ]]; then
+    ext=""
+  else
+    ext=".$ext"
+  fi
+  local candidate="$path"
+  local i=1
+  while [[ -e "$candidate" ]]; do
+    candidate="$dir/${name} (${i})${ext}"
+    ((i++))
+  done
+  printf '%s' "$candidate"
+}
+
+download_one() {
+  local url="$1"
+  [[ -z "${url// }" ]] && return 0
+
+  if [[ ! "$url" =~ ^https?:// ]]; then
+    notify "$app_title" "URL must start with http:// or https://"
+    echo "Invalid URL: $url"
+    return 1
+  fi
+
+  local base="${url##*/}"
+  [[ -z "$base" ]] && base="download_$(date +%Y%m%d_%H%M%S)"
+  local safe
+  safe="$(printf '%s' "$base" | tr -cd '[:alnum:].,_-')"
+  [[ -z "$safe" ]] && safe="download_$(date +%Y%m%d_%H%M%S)"
+
+  mkdir -p "$downloads_dir"
+  local dest="$downloads_dir/$safe"
+  if [[ -e "$dest" && -s "$dest" ]]; then
+    dest="$(unique_path "$dest")"
+  fi
+
+  echo "Downloading: $url"
+  echo "  -> $dest"
+
+  if curl -fL --retry 3 --continue-at - -o "$dest" "$url"; then
+    notify "$app_title" "Finished: $(basename "$dest")"
+    echo "✓ Done"
+  else
+    [[ -f "$dest" && ! -s "$dest" ]] && rm -f "$dest"
+    notify "$app_title" "Download failed."
+    echo "✗ Failed: $url"
+  fi
+}
+
+# Main loop
+while true; do
+  urls="$(prompt_urls || true)"
+  [[ -z "${urls// }" ]] && echo "No URL provided. Exiting." && exit 0
+
+  # Handle multiple lines (each line = one URL)
+  while IFS= read -r line; do
+    set +e
+    download_one "$line"
+    status=$?
+    set -e
+    if [[ $status -eq 1 ]]; then
+      echo "Invalid URL provided; re-opening prompt..."
+      quick_message || true
+      continue 2
+    fi
+  done <<< "$urls"
+
+  answer="$(confirm_another || true)"
+  sleep 0.1
+  [[ "$answer" != "Yes" ]] && break
+done
